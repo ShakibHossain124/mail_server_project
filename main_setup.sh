@@ -1,113 +1,175 @@
 #!/bin/bash
 
-# Check for root privileges
+# ===================================
+# DIALOG-BASED MAIL SERVER MANAGEMENT
+# ===================================
+
+# Admin credentials
+ADMIN_USER="admin"
+ADMIN_PASS="1234"  # Change this for security
+
+# Root check
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Please run with sudo!"
+    echo "Please run this script with sudo!"
     exit 1
 fi
 
-# Main menu function
-show_menu() {
-    clear
-    echo "=============================="
-    echo "  MAIL SERVER SETUP - OS COURSE"
-    echo "=============================="
-    echo "1. Install & Configure Server"
-    echo "2. Create Email User"
-    echo "3. Send Test Email"
-    echo "4. Check User Mailbox"
-    echo "5. View Server Status"
-    echo "6. Exit"
-    echo "=============================="
-    read -p "Enter choice [1-6]: " choice
+# =========================
+# Admin Login
+# =========================
+login() {
+    local username password
+    username=$(dialog --stdout --inputbox "Enter admin username:" 8 40)
+    password=$(dialog --stdout --insecure --passwordbox "Enter admin password:" 8 40)
+
+    if [[ "$username" != "$ADMIN_USER" || "$password" != "$ADMIN_PASS" ]]; then
+        dialog --msgbox "Invalid credentials! Exiting..." 6 40
+        clear
+        exit 1
+    fi
 }
 
-# Install function
+# =========================
+# Install Mail Server
+# =========================
 install_server() {
-    echo -e "\n[INSTALLING PACKAGES]"
+    dialog --infobox "Installing mail server..." 5 50
+    sleep 1
     apt update
-    apt install -y postfix dovecot-imapd dovecot-pop3d mailutils
-    
-    echo -e "\n[CONFIGURING POSTFIX]"
+    apt install -y postfix dovecot-imapd dovecot-pop3d mailutils dialog sendmail
+
+    # Configure postfix for local delivery to /var/mail
     postconf -e "myhostname = localhost"
     postconf -e "mydestination = localhost"
     postconf -e "inet_interfaces = loopback-only"
     postconf -e "mynetworks = 127.0.0.0/8"
-    
-    echo -e "\n[CONFIGURING DOVECOT]"
+    postconf -e "home_mailbox = "
+    postconf -e "mailbox_command ="
+
+    # Dovecot configuration
     sed -i 's/^#disable_plaintext_auth = yes/disable_plaintext_auth = no/' /etc/dovecot/conf.d/10-auth.conf
     sed -i 's/^auth_mechanisms = .*/auth_mechanisms = plain/' /etc/dovecot/conf.d/10-auth.conf
     sed -i 's|^mail_location = .*|mail_location = mbox:~/mail:INBOX=/var/mail/%u|' /etc/dovecot/conf.d/10-mail.conf
-    
-    echo -e "\n[RESTARTING SERVICES]"
+
     systemctl restart postfix dovecot
-    echo -e "\nSERVER SETUP COMPLETE!"
-    sleep 2
+    dialog --msgbox "Mail server installed!\nEmails will now go to /var/mail/username" 7 60
 }
 
-# User creation
+# =========================
+# Create System User
+# =========================
 create_user() {
-    read -p "Enter username: " username
+    local username password
+    username=$(dialog --stdout --inputbox "Enter new username:" 8 40)
     if id "$username" &>/dev/null; then
-        echo "User $username already exists!"
+        dialog --msgbox "User $username already exists!" 6 40
     else
-        adduser --disabled-password --gecos "" "$username"
-        echo "User $username created!"
+        password=$(dialog --stdout --insecure --passwordbox "Enter password:" 8 40)
+        adduser --gecos "" --disabled-password "$username"
+        echo "$username:$password" | chpasswd
+        dialog --msgbox "User $username created!" 6 50
     fi
-    sleep 1
 }
 
-# Email sending
+# =========================
+# List Users (UID >= 1000)
+# =========================
+list_users() {
+    local users
+    users=$(awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd)
+    dialog --msgbox "System Users:\n$users" 20 60
+}
+
+# =========================
+# Send Email (via sendmail)
+# =========================
 send_email() {
-    read -p "Sender address: " sender
-    read -p "Recipient address: " recipient
-    read -p "Subject: " subject
-    echo "Enter message (Ctrl+D to finish):"
-    cat | mail -s "$subject" -r "$sender" "$recipient"
-    echo "Email sent to $recipient!"
-    sleep 1
+    local users from to subject body tmpfile menu_items
+
+    users=$(awk -F: '$3>=1000 && $3<65534 {print $1}' /etc/passwd)
+    menu_items=""
+    for u in $users; do
+        menu_items+="$u $u "
+    done
+
+    from=$(dialog --stdout --menu "Select Sender" 20 60 10 $menu_items)
+    to=$(dialog --stdout --inputbox "Enter recipient username:" 8 40)
+    subject=$(dialog --stdout --inputbox "Enter subject:" 8 50)
+
+    # Multi-line body via temporary file
+    tmpfile=$(mktemp)
+    dialog --editbox "$tmpfile" 15 60 2>"$tmpfile"
+    body=$(cat "$tmpfile")
+    rm -f "$tmpfile"
+
+    # Sendmail command to deliver to /var/mail/username
+    sudo -u "$from" /usr/sbin/sendmail "$to" <<EOF
+From: $from
+To: $to
+Subject: $subject
+
+$body
+EOF
+
+    dialog --msgbox "Email sent from $from to $to!\nDelivered to /var/mail/$to" 7 60
 }
 
-# Mailbox checking
-check_mailbox() {
-    read -p "Username to check: " username
+# =========================
+# Check Inbox
+# =========================
+check_inbox() {
+    local username mailbox
+    username=$(dialog --stdout --inputbox "Enter username to check inbox:" 8 40)
     mailbox="/var/mail/$username"
-    
-    if [ ! -f "$mailbox" ]; then
-        echo "No mailbox found for $username!"
-    elif [ ! -s "$mailbox" ]; then
-        echo "Mailbox is empty!"
+
+    if [ ! -f "$mailbox" ] || [ ! -s "$mailbox" ]; then
+        dialog --msgbox "Inbox is empty!" 6 40
     else
-        echo -e "\n=== MAILBOX CONTENTS ===\n"
-        cat "$mailbox"
-        echo -e "\n========================"
+        dialog --textbox "$mailbox" 20 80
     fi
-    read -p "Press [Enter] to continue"
 }
 
-# Service status check
+# =========================
+# Server Status
+# =========================
 server_status() {
-    echo -e "\n[POSTFIX STATUS]"
-    systemctl status postfix --no-pager | head -5
-    
-    echo -e "\n[DOVECOT STATUS]"
-    systemctl status dovecot --no-pager | head -5
-    
-    echo -e "\n[OPEN PORTS]"
-    ss -ltn | grep -E ':25|:110|:143'
-    read -p "Press [Enter] to continue"
+    local postfix_status dovecot_status queue
+    postfix_status=$(systemctl is-active postfix)
+    dovecot_status=$(systemctl is-active dovecot)
+    queue=$(mailq | head -20)
+    dialog --msgbox "Postfix: $postfix_status\nDovecot: $dovecot_status\nMail Queue (Top 20):\n$queue" 20 80
 }
 
-# Main program loop
-while true; do
-    show_menu
-    case $choice in
-        1) install_server ;;
-        2) create_user ;;
-        3) send_email ;;
-        4) check_mailbox ;;
-        5) server_status ;;
-        6) echo "Goodbye!"; exit 0 ;;
-        *) echo "Invalid option!"; sleep 1 ;;
-    esac
-done
+# =========================
+# Main Menu
+# =========================
+main_menu() {
+    while true; do
+        choice=$(dialog --stdout --menu "MAIL SERVER MENU" 20 60 8 \
+            1 "Install & Configure Server" \
+            2 "Create Email User" \
+            3 "Send Email" \
+            4 "Check User Mailbox" \
+            5 "Server Status" \
+            6 "List Users" \
+            7 "Exit")
+
+        case $choice in
+            1) install_server ;;
+            2) create_user ;;
+            3) send_email ;;
+            4) check_inbox ;;
+            5) server_status ;;
+            6) list_users ;;
+            7) clear; exit 0 ;;
+            *) dialog --msgbox "Invalid choice!" 6 40 ;;
+        esac
+    done
+}
+
+# =========================
+# Run Script
+# =========================
+login
+main_menu
+
